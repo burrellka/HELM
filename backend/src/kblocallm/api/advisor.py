@@ -733,10 +733,15 @@ async def _synthesize(
                     )},
                 ],
                 "max_tokens": _SYNTHESIS_MAX_TOKENS, "stream": False,
-                # Analyze is the deep teaching write-up — reasoning is WANTED
-                # here, so we send no enable_thinking and respect the model's
-                # loaded default. The generous budget + reasoned-fallback handle
-                # a reasoning model; the COMPLETION timeout clears cold prefill.
+                # Analyze is the deep teaching write-up — a multi-step reasoning
+                # task — so thinking is explicitly ON. The flag must be set per
+                # request: the server default is `--reasoning off`, and the ONLY
+                # lever that overrides it is this NESTED chat_template_kwargs
+                # (top-level reasoning/reasoning_effort is ignored). Omitting it
+                # would silently inherit OFF. _SYNTHESIS_MAX_TOKENS is sized for
+                # reasoning headroom + the answer; reasoned-fallback + the
+                # truncation note catch a budget overrun.
+                "chat_template_kwargs": {"enable_thinking": True},
             },
             timeout=COMPLETION,
         )
@@ -830,7 +835,12 @@ async def advisor_chat(body: ChatBody, request: Request) -> dict:
         resp = await client.request(
             "POST", "/api/v1/chat/completions",
             json_body={"model": analysis_model, "messages": messages,
-                       "max_tokens": _CHAT_MAX_TOKENS, "stream": False},
+                       "max_tokens": _CHAT_MAX_TOKENS, "stream": False,
+                       # Grounded model-advice Q&A — reasoning wanted. Explicit
+                       # per-request (server default is OFF; nested flag is the
+                       # only override). The chat UI renders reasoning as a live
+                       # 'thinking' indicator, so OFF would also dim that UX.
+                       "chat_template_kwargs": {"enable_thinking": True}},
             timeout=COMPLETION,
         )
     except UpstreamError as e:
@@ -873,6 +883,11 @@ async def advisor_chat_stream(body: ChatBody, request: Request) -> StreamingResp
                     "model": analysis_model, "messages": messages,
                     "max_tokens": _CHAT_MAX_TOKENS, "stream": True,
                     "stream_options": {"include_usage": True},
+                    # Thinking ON, explicit per request (matches the non-stream
+                    # chat above). This is what makes the live 'thinking'
+                    # indicator fire; the server default is OFF and only this
+                    # nested flag overrides it.
+                    "chat_template_kwargs": {"enable_thinking": True},
                 },
             ):
                 if not line or not line.startswith("data:"):

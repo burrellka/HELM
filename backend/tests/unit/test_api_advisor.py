@@ -204,13 +204,21 @@ def test_summary_pins_thinking_off(client):
     assert body["chat_template_kwargs"]["enable_thinking"] is False
 
 
-def test_analyze_leaves_thinking_to_the_model(client):
-    """Analyze is the deep teaching write-up — reasoning is WANTED there, so HELM
-    sends no enable_thinking and respects the model's loaded default (the generous
-    budget + reasoned-fallback handle a reasoning model)."""
+def test_analyze_pins_thinking_on(client):
+    """Analyze is the deep teaching write-up — a multi-step reasoning task — so
+    thinking is explicitly ON. The flag MUST be set per request: the server
+    default is --reasoning off, so omitting it would silently inherit OFF."""
     client.post(f"/api/v1/advisor/analyze/{GEMMA}?synthesize=true")
     body = client.stub.last_chat_body
-    assert "chat_template_kwargs" not in body
+    assert body["chat_template_kwargs"]["enable_thinking"] is True
+
+
+def test_chat_pins_thinking_on(client):
+    """Grounded advice Q&A reasons, and the chat UI renders the reasoning channel
+    live — so thinking is explicitly ON for the chat call too."""
+    client.post("/api/v1/advisor/chat", json={"model_id": GEMMA, "message": "is this a fit for agents?"})
+    body = client.stub.last_chat_body
+    assert body["chat_template_kwargs"]["enable_thinking"] is True
 
 
 def test_truncated_summary_is_flagged(client):
