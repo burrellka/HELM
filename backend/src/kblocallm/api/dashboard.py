@@ -173,6 +173,18 @@ async def dashboard(request: Request, refresh_static: bool = False) -> Dashboard
     if params_error:
         errors["config"] = params_error
 
+    # The catalog (near-static — changes only on pull/delete) gives each model's
+    # weights size, for the stray flag's "memory use". Cached like system-info so
+    # it isn't re-pulled every 5s. A miss costs the size, never the table.
+    catalog, _catalog_err = await cache.get(
+        "catalog", lambda: read("/api/v1/models?show_all=true"), force=refresh_static,
+    )
+    catalog_sizes: dict[str, float] = {}
+    _entries = (catalog.get("data", catalog) if isinstance(catalog, dict) else catalog) or []
+    for m in _entries:
+        if isinstance(m, dict) and isinstance(m.get("size"), (int, float)) and m.get("id"):
+            catalog_sizes[m["id"]] = float(m["size"])
+
     backend_states = {}
     if isinstance(health, dict):
         models = health.get("all_models_loaded")
@@ -224,6 +236,7 @@ async def dashboard(request: Request, refresh_static: bool = False) -> Dashboard
         params=params,
         backend_states=backend_states,
         golden_configs=golden_configs,
+        catalog_sizes=catalog_sizes,
         gpu_temp_c=sensors.temp_c,
         gpu_power_w=sensors.power_w,
         reachable="health" not in errors,

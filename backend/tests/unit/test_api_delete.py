@@ -1,0 +1,112 @@
+"""Delete guards: shared-checkpoint refusal, loaded/pinned refusal, dry-run.
+
+Modelled on the real incident: the stray `Gemma-4-26B-A4B-it-GGUF` and prod
+`Gemma-4-26B-A4B-it-MTP-GGUF` share the weights file
+`unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M`. Delete must never remove a file
+another registration uses.
+"""
+from __future__ import annotations
+
+import pytest
+from starlette.testclient import TestClient
+
+SHARED_CK = "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M"
+
+
+class StubClient:
+    def __init__(self):
+        self._admin = True
+        self.deleted: list[str] = []
+        # Registry: the shared pair + a standalone model + a loaded/pinned one.
+        self.catalog = [
+            {"id": "Gemma-4-26B-A4B-it-GGUF", "checkpoint": SHARED_CK, "size": 16.9, "downloaded": True},
+            {"id": "Gemma-4-26B-A4B-it-MTP-GGUF", "checkpoint": SHARED_CK, "size": 17.3, "downloaded": True},
+            {"id": "Solo-7B-GGUF", "checkpoint": "org/solo:Q4", "size": 4.2, "downloaded": True},
+            {"id": "Loaded-3B", "checkpoint": "org/loaded:Q4", "size": 2.0, "downloaded": True},
+        ]
+        self.loaded = [{"model_name": "Loaded-3B", "loaded": True, "pinned": False}]
+
+    @property
+    def has_admin_key(self) -> bool:
+        return self._admin
+
+    async def request(self, method, path, *, admin=False, timeout=None, json_body=None, params=None):
+        if "/models" in path:
+            return {"data": self.catalog}
+        if path.endswith("/health"):
+            return {"all_models_loaded": self.loaded}
+        if path.endswith("/api/v1/delete"):
+            self.deleted.append((json_body or {}).get("model_name"))
+            return {"ok": True}
+        return {"ok": True}
+
+    async def aclose(self):
+        pass
+
+
+@pytest.fixture
+def client(data_dir):
+    from kblocallm.main import create_app
+    app = create_app()
+    with TestClient(app) as c:
+        app.state.lemonade = StubClient()
+        c.post("/api/v1/auth/setup", json={"password": "a-long-enough-pw"})
+        c.stub = app.state.lemonade
+        yield c
+
+
+def _delete(client, name, **kw):
+    return client.post("/api/v1/library/delete", json={"model_name": name, **kw})
+
+
+def test_shared_checkpoint_is_refused_and_deletes_nothing(client):
+    r = _delete(client, "Gemma-4-26B-A4B-it-GGUF", confirm=True)
+    assert r.status_code == 409
+    d = r.json()["detail"]
+    assert d["code"] == "shared_checkpoint"
+    assert d["blockers"][0]["shared_with"] == ["Gemma-4-26B-A4B-it-MTP-GGUF"]
+    assert client.stub.deleted == []          # nothing removed
+
+
+def test_dry_run_shows_the_plan_without_deleting(client):
+    r = _delete(client, "Gemma-4-26B-A4B-it-GGUF", dry_run=True)
+    assert r.status_code == 200
+    j = r.json()
+    assert j["dry_run"] is True and j["blocked"] is True
+    assert j["plan"]["shared_with"] == ["Gemma-4-26B-A4B-it-MTP-GGUF"]
+    assert j["plan"]["would_remove_weights"] is False   # shared -> file kept
+    assert j["plan"]["size_gb"] == 16.9
+    assert client.stub.deleted == []
+
+
+def test_loaded_model_is_refused(client):
+    r = _delete(client, "Loaded-3B", confirm=True)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "loaded"
+    assert client.stub.deleted == []
+
+
+def test_pinned_model_is_refused(client):
+    client.stub.loaded = [{"model_name": "Loaded-3B", "loaded": True, "pinned": True}]
+    r = _delete(client, "Loaded-3B", confirm=True)
+    codes = {b["code"] for b in r.json()["detail"]["blockers"]}
+    assert r.status_code == 409 and "pinned" in codes
+
+
+def test_unregistered_model_is_404(client):
+    r = _delete(client, "does-not-exist", confirm=True)
+    assert r.status_code == 404 and r.json()["detail"]["code"] == "not_registered"
+
+
+def test_standalone_model_needs_confirm_then_deletes(client):
+    # No sharers, not loaded: the only gate is confirm.
+    assert _delete(client, "Solo-7B-GGUF").status_code == 409   # needs_confirmation
+    assert client.stub.deleted == []
+    r = _delete(client, "Solo-7B-GGUF", confirm=True)
+    assert r.status_code == 200 and r.json()["deleted"] is True
+    assert client.stub.deleted == ["Solo-7B-GGUF"]
+
+
+def test_standalone_dry_run_would_remove_weights(client):
+    j = _delete(client, "Solo-7B-GGUF", dry_run=True).json()
+    assert j["blocked"] is False
+    assert j["plan"]["would_remove_weights"] is True and j["plan"]["size_gb"] == 4.2

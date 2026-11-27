@@ -258,6 +258,11 @@ export interface ModelRow {
   /** Drift of the running config from the operator's golden baseline, when one
    *  is pinned. null = no golden, or a clean match (the row says nothing). */
   golden_drift: GoldenDriftView | null;
+  /** Loaded but not part of the declared fleet (no golden pinned, while some
+   *  golden exists) — a stray to flag. */
+  stray: boolean;
+  /** Weights size in GB (catalog download footprint, NOT live VRAM). */
+  weights_gb: number | null;
 }
 
 export interface GoldenDriftView {

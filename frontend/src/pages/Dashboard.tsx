@@ -570,6 +570,7 @@ function Row({ model, managementEnabled, act, onConfigure, onUpdate, onOpenDetai
           <span style={{ fontWeight: 600 }}>{model.model_name}</span>
           {updateAvailable && <UpdatePill onClick={() => onUpdate?.(model.model_name)} />}
           {model.golden_drift && <GoldenDriftBadge drift={model.golden_drift} />}
+          {model.stray && <StrayBadge weightsGb={model.weights_gb} />}
         </div>
         {model.checkpoint && (
           <div className="stat-sub mono" style={{
@@ -727,6 +728,25 @@ function UpdatePill({ onClick }: { onClick: () => void }) {
   );
 }
 
+/** Flags a loaded model that isn't in the declared fleet (no golden pinned) —
+ *  the "stray loaded on-demand and never unloaded" case. Shows the weights size
+ *  as the memory-cost proxy (Lemonade exposes no live per-model VRAM). */
+function StrayBadge({ weightsGb }: { weightsGb: number | null }) {
+  const size = weightsGb != null ? ` · ~${weightsGb.toFixed(1)} GB weights` : '';
+  return (
+    <span
+      title={"Loaded but NOT in your declared fleet (no golden config pinned). A stray — e.g. a "
+        + "model a test script loaded on demand that nothing unloaded. Weights size shown is the "
+        + "download footprint, not live VRAM (Lemonade reports no per-model memory)."}
+      style={{
+        cursor: 'help', border: '1px solid var(--status-warn)', color: 'var(--status-warn)',
+        borderRadius: 999, padding: '0.0625rem 0.5rem', fontSize: '0.6875rem', fontWeight: 700,
+        letterSpacing: '0.02em', whiteSpace: 'nowrap',
+      }}
+    >⚠ not in fleet{size}</span>
+  );
+}
+
 /** The golden-config drift alarm. Loud (bad) when the critical --reasoning flag
  *  drifted; amber otherwise; grey when a golden exists but the running config
  *  couldn't be read. Only rendered when there IS drift (a clean match arrives
@@ -839,8 +859,11 @@ function Status({ model }: { model: ModelRow }) {
         <div
           className={model.restart_is_recent ? undefined : 'stat-sub'}
           style={{ fontSize: '0.75rem', color: model.restart_is_recent ? 'var(--status-warn)' : undefined }}
+          title={"HELM's last OBSERVED backend restart (a pid change), with full date. This is NOT "
+            + "the original load time — HELM can't read the process start time without host "
+            + "access — so it's labelled for what it is: the last state change HELM saw."}
         >
-          restarted {new Date(model.last_restart_at).toLocaleTimeString()}
+          last state change {new Date(model.last_restart_at).toLocaleString()}
         </div>
       )}
       {model.watchdog_reset && (

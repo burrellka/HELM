@@ -685,39 +685,118 @@ class DeleteBody(BaseModel):
     #: Deleting weights is irreversible and can be 20GB of re-download over a
     #: home link. An explicit confirm is the cheapest possible guard.
     confirm: bool = False
+    #: Show what deletion WOULD remove (and what would block it) without
+    #: touching anything. The safe way to answer "is this safe to delete?".
+    dry_run: bool = False
 
 
 @router.post("/delete")
 async def delete(body: DeleteBody, request: Request) -> dict:
-    """Delete a downloaded model. Irreversible; hence the confirm."""
-    client = _require_admin(request)
-    if not body.confirm:
-        raise HTTPException(status_code=409, detail={
-            "code": "needs_confirmation",
-            "message": (
-                f"Deleting {body.model_name} removes its weights from disk. This cannot be "
-                f"undone and re-downloading may be many GB. Send confirm=true to proceed."
-            ),
-        })
+    """Delete a registered model. Irreversible, so it is guarded hard.
+
+    Lemonade's delete removes the WEIGHTS FILE, not just the registration — and
+    two registrations can point at the SAME checkpoint (the live case: the stray
+    `Gemma-4-26B-A4B-it-GGUF` and prod `-MTP-GGUF` both use
+    `unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M`). So before deleting anything HELM
+    cross-checks the checkpoint against every other registration and REFUSES when
+    it is shared — deleting it would pull the weights out from under the other
+    model. It also refuses a loaded or pinned model, and `dry_run` reports exactly
+    what would happen without touching a thing.
+    """
+    # A real delete is a management write — refuse early and clearly without the
+    # key, like every other write. A DRY-RUN only reads (catalog + health), so it
+    # is allowed on a read-only HELM: that is the safe preview.
+    if not body.dry_run:
+        _require_admin(request)
+    client: LemonadeClient = request.app.state.lemonade
+
+    # Registry: the target plus everything that could share its checkpoint.
+    try:
+        catalog = await client.request(
+            "GET", "/api/v1/models", params={"show_all": "true"}, timeout=FAST)
+    except UpstreamError as e:
+        raise HTTPException(status_code=502, detail={"kind": e.kind, "detail": str(e)})
+    entries = catalog.get("data", catalog) if isinstance(catalog, dict) else catalog
+    entries = [m for m in (entries or []) if isinstance(m, dict)]
+    target = next((m for m in entries if m.get("id") == body.model_name), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "not_registered",
+            "message": f"{body.model_name} is not a registered model; nothing to delete."})
+
+    checkpoint = target.get("checkpoint")
+    size_gb = target.get("size")
+    # Other registrations on the SAME checkpoint file. Deleting the file breaks
+    # every one of them, so a shared checkpoint is a hard refusal.
+    shared_with = sorted(
+        m.get("id") for m in entries
+        if m.get("id") != body.model_name and checkpoint and m.get("checkpoint") == checkpoint
+    )
+
+    # Loaded / pinned state, from health (best-effort; a read failure must not
+    # let a delete through, so a loaded check that can't run becomes a blocker).
+    is_loaded = is_pinned = False
+    health_read_failed = False
     try:
         health = await client.request("GET", "/api/v1/health", timeout=FAST)
-        loaded = {
-            m.get("model_name") for m in (health.get("all_models_loaded") or [])
-            if isinstance(m, dict)
-        }
-        if body.model_name in loaded:
-            # Refuse rather than find out what the router does with weights
-            # that vanish under a running backend.
-            raise HTTPException(status_code=409, detail={
-                "code": "loaded",
-                "message": (
-                    f"{body.model_name} is currently LOADED. Unload it before deleting its "
-                    f"weights."
-                ),
-            })
+        rec = next((m for m in (health.get("all_models_loaded") or [])
+                    if isinstance(m, dict) and m.get("model_name") == body.model_name), None)
+        if rec is not None and rec.get("loaded") is not False:
+            is_loaded = True
+            is_pinned = rec.get("pinned") is True
     except UpstreamError:
-        logger.warning("Could not verify loaded state before delete of %s", body.model_name)
+        health_read_failed = True
+        logger.warning("Could not read loaded state before delete of %s", body.model_name)
 
+    # Blockers, most-severe first. Each is a hard refusal (shared/loaded/pinned
+    # can never be overridden by confirm) — confirm only gates the file removal.
+    blockers: list[dict[str, Any]] = []
+    if shared_with:
+        blockers.append({"code": "shared_checkpoint", "shared_with": shared_with,
+                         "message": (
+            f"The weights file {checkpoint} is also used by: {', '.join(shared_with)}. "
+            f"Deleting would remove files those models need, so HELM refuses. Remove those "
+            f"registrations first if you truly want the file gone.")})
+    if is_loaded:
+        blockers.append({"code": "loaded", "message":
+            f"{body.model_name} is currently LOADED. Unload it before deleting its weights."})
+    if is_pinned:
+        blockers.append({"code": "pinned", "message":
+            f"{body.model_name} is PINNED. Unpin (and unload) it before deleting."})
+    if health_read_failed:
+        blockers.append({"code": "state_unknown", "message":
+            "HELM could not read the fleet state, so it cannot confirm this model is not "
+            "loaded or pinned. Refusing to delete blind."})
+
+    plan = {
+        "model_name": body.model_name,
+        "checkpoint": checkpoint,
+        "size_gb": size_gb,
+        "shared_with": shared_with,
+        "loaded": is_loaded,
+        "pinned": is_pinned,
+        # With no sharers and no blockers, the weights file is what goes.
+        "would_remove_weights": not shared_with,
+    }
+
+    if body.dry_run:
+        return {"dry_run": True, "blocked": bool(blockers), "blockers": blockers, "plan": plan}
+
+    if blockers:
+        # 409: a gate, not a 500. The body carries every reason + the plan.
+        raise HTTPException(status_code=409, detail={
+            "code": blockers[0]["code"], "blockers": blockers, "plan": plan,
+            "message": blockers[0]["message"]})
+
+    if not body.confirm:
+        raise HTTPException(status_code=409, detail={
+            "code": "needs_confirmation", "plan": plan,
+            "message": (
+                f"Deleting {body.model_name} removes its weights ({size_gb} GB) from disk. This "
+                f"cannot be undone and re-downloading may be many GB. Send confirm=true to proceed.")})
+
+    # The actual removal is a management write — now the admin key is required.
+    client = _require_admin(request)
     try:
         result = await client.request(
             "POST", "/api/v1/delete", admin=True,
@@ -727,4 +806,5 @@ async def delete(body: DeleteBody, request: Request) -> dict:
         raise HTTPException(status_code=502, detail={"kind": e.kind, "detail": str(e)})
 
     _cache(request).invalidate()
-    return {"deleted": True, "result": result}
+    return {"deleted": True, "removed": {"checkpoint": checkpoint, "size_gb": size_gb},
+            "result": result}

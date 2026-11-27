@@ -393,10 +393,14 @@ def test_delete_requires_confirmation(app_client):
 
 
 def test_delete_refuses_a_loaded_model(app_client):
+    # Gemma-MTP is loaded AND shares its UD-Q4_K_M weights with the non-MTP
+    # registration, so delete refuses (409) and the blockers carry 'loaded'
+    # (shared_checkpoint leads, as the file-safety guard outranks runtime state).
     r = app_client.post("/api/v1/library/delete",
                         json={"model_name": "Gemma-4-26B-A4B-it-MTP-GGUF", "confirm": True})
     assert r.status_code == 409
-    assert r.json()["detail"]["code"] == "loaded"
+    codes = {b["code"] for b in r.json()["detail"]["blockers"]}
+    assert "loaded" in codes
 
 
 def test_pull_is_server_owned_so_it_survives_a_refresh(app_client):

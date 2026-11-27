@@ -164,6 +164,17 @@ class ModelRow(BaseModel):
     #: is how a silently-dropped `--reasoning off` becomes a visible alarm.
     golden_drift: GoldenDriftView | None = None
 
+    #: True when this loaded model is NOT part of the declared fleet (no golden
+    #: pinned) WHILE a fleet is declared (at least one golden exists). This is the
+    #: "stray" flag: a model loaded on-demand by a test script that nothing
+    #: unloaded sat resident for 32h. None/false until the operator declares a
+    #: fleet by pinning goldens, so it never false-flags on a fresh install.
+    stray: bool = False
+    #: Weights size in GB from the catalog (the download footprint). NOT live
+    #: VRAM — Lemonade exposes no per-model memory — but the honest proxy for
+    #: "how much is this stray costing". None when unknown.
+    weights_gb: float | None = None
+
 
 class ThroughputView(BaseModel):
     tokens_per_second: float | None = None
@@ -322,6 +333,7 @@ def build_dashboard(
     backend_states: dict[str, BackendState] | None = None,
     *,
     golden_configs: dict[str, GoldenConfig] | None = None,
+    catalog_sizes: dict[str, float] | None = None,
     gpu_temp_c: float | None = None,
     gpu_power_w: float | None = None,
     reachable: bool = True,
@@ -339,6 +351,10 @@ def build_dashboard(
     params = params if isinstance(params, dict) else {}
     backend_states = backend_states or {}
     golden_configs = golden_configs or {}
+    catalog_sizes = catalog_sizes or {}
+    # A fleet is "declared" once the operator has pinned any golden; only then can
+    # HELM call a model a stray. No goldens pinned -> no fleet known -> no flags.
+    fleet_declared = bool(golden_configs)
 
     raw_models = health.get("all_models_loaded")
     raw_models = raw_models if isinstance(raw_models, list) else []
@@ -404,6 +420,8 @@ def build_dashboard(
                 port=_port(model),
                 backend_url=model.get("backend_url"),
                 golden_drift=_golden_drift(golden_configs.get(name), model),
+                stray=fleet_declared and name not in golden_configs,
+                weights_gb=catalog_sizes.get(name),
             )
         )
 

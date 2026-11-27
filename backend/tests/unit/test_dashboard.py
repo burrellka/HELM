@@ -46,6 +46,39 @@ def _row(dash, name):
 # -- the resource header ---------------------------------------------------
 
 
+def _build(**kw):
+    base = dict(health=_fixture("health"), system_stats=_fixture("system-stats"),
+                system_info=_fixture("system-info"), stats=_fixture("stats"),
+                params=_fixture("params"), now=NOW)
+    base.update(kw)
+    return build_dashboard(**base)
+
+
+def test_no_goldens_means_no_stray_flags():
+    """Until a fleet is declared (a golden pinned), HELM cannot know what a stray
+    is — so nothing flags, however many models are loaded."""
+    dash = _build()
+    assert all(not r.stray for r in dash.models)
+
+
+def test_a_loaded_model_without_a_golden_is_a_stray():
+    """With a fleet declared, a loaded model that has no golden pinned flags as a
+    stray; the golden-pinned ones do not."""
+    from kblocallm.domain.golden import GoldenConfig
+    dash0 = _build()
+    names = [r.model_name for r in dash0.models]
+    assert len(names) >= 2
+    fleet_member, stray_name = names[0], names[1]
+    dash = _build(
+        golden_configs={fleet_member: GoldenConfig(model_id=fleet_member)},
+        catalog_sizes={stray_name: 22.0},
+    )
+    assert _row(dash, fleet_member).stray is False
+    row = _row(dash, stray_name)
+    assert row.stray is True
+    assert row.weights_gb == 22.0
+
+
 def test_the_bar_is_drawn_against_the_real_pool(live):
     pool = live.resources.pool
     assert pool.capacity_gb == 120.0
