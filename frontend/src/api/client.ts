@@ -793,7 +793,7 @@ export const api = {
       `/library/card/${encodeURIComponent(modelId)}`),
 
   deleteModel: (model_name: string, confirm = false) =>
-    request<{ deleted: boolean }>('/library/delete', {
+    request<{ deleted: boolean; note?: string }>('/library/delete', {
       method: 'POST', body: JSON.stringify({ model_name, confirm }),
     }),
 

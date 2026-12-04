@@ -25,6 +25,10 @@ class StubClient:
             {"id": "Loaded-3B", "checkpoint": "org/loaded:Q4", "size": 2.0, "downloaded": True},
         ]
         self.loaded = [{"model_name": "Loaded-3B", "loaded": True, "pinned": False}]
+        #: When True, delete returns success but does NOT remove the registration
+        #: (models whose files live outside Lemonade's managed storage). The
+        #: read-back must catch this and report deleted:false.
+        self.delete_noops = False
 
     @property
     def has_admin_key(self) -> bool:
@@ -36,7 +40,11 @@ class StubClient:
         if path.endswith("/health"):
             return {"all_models_loaded": self.loaded}
         if path.endswith("/api/v1/delete"):
-            self.deleted.append((json_body or {}).get("model_name"))
+            name = (json_body or {}).get("model_name")
+            self.deleted.append(name)
+            if not self.delete_noops:
+                # A real delete removes the registration (so the read-back sees it gone).
+                self.catalog = [m for m in self.catalog if m.get("id") != name]
             return {"ok": True}
         return {"ok": True}
 
@@ -110,3 +118,15 @@ def test_standalone_dry_run_would_remove_weights(client):
     j = _delete(client, "Solo-7B-GGUF", dry_run=True).json()
     assert j["blocked"] is False
     assert j["plan"]["would_remove_weights"] is True and j["plan"]["size_gb"] == 4.2
+
+
+def test_a_noop_delete_is_reported_honestly_not_as_deleted(client):
+    """The silent-failure bug: Lemonade accepts the delete (external-path model)
+    but removes nothing, so the model is still registered. HELM must read back
+    and report deleted:false with a reason — never a false 'deleted'."""
+    client.stub.delete_noops = True
+    r = _delete(client, "Solo-7B-GGUF", confirm=True)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["deleted"] is False
+    assert "still" in body["note"].lower() and "Solo-7B-GGUF" in body["note"]

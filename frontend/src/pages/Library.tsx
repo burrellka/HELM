@@ -22,6 +22,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   api,
+  ApiError,
   type Drift,
   type HFDetail,
   type HFHit,
@@ -538,6 +539,30 @@ function EntryCard({ entry, managementEnabled, onEdit, onLoad, onRevert, onRawCo
   onAnalyze: () => void; onPull: (mode: 'download' | 'update') => void; onChanged: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  // Delete result/refusal, surfaced on the card. Without this the ConfirmButton
+  // swallowed every response — a shared-weights refusal, a Lemonade no-op on an
+  // external-path model, any error — and the click looked like it did nothing.
+  const [delNote, setDelNote] = useState<string | null>(null);
+
+  const runDelete = async () => {
+    setDelNote(null);
+    try {
+      const r = await api.deleteModel(entry.model_id, true);
+      if (r.deleted === false) {
+        setDelNote(r.note ?? 'Lemonade reported success but the model is still registered.');
+        return;
+      }
+      onChanged();
+    } catch (e) {
+      // ApiError carries the backend's 409 detail (blocker reasons + plan).
+      const d = (e instanceof ApiError ? e.detail : null) as
+        { message?: string; blockers?: { message: string }[] } | null;
+      setDelNote(
+        d?.blockers?.map((b) => b.message).join(' ')
+        || d?.message
+        || (e instanceof Error ? e.message : String(e)));
+    }
+  };
 
   const toggleFavorite = async () => {
     setBusy(true);
@@ -636,7 +661,7 @@ function EntryCard({ entry, managementEnabled, onEdit, onLoad, onRevert, onRawCo
               label="Delete"
               armedLabel="Delete weights"
               title="Removes the weights from disk. Re-downloading may be many GB."
-              onConfirm={async () => { await api.deleteModel(entry.model_id, true); onChanged(); }}
+              onConfirm={() => void runDelete()}
             />
           )}
           {!entry.downloaded && managementEnabled && (
@@ -645,6 +670,11 @@ function EntryCard({ entry, managementEnabled, onEdit, onLoad, onRevert, onRawCo
           )}
         </div>
       </div>
+      {delNote && (
+        <div style={{ marginTop: '0.5rem' }}>
+          <Callout tone="warn" title="Delete did not complete">{delNote}</Callout>
+        </div>
+      )}
     </div>
   );
 }

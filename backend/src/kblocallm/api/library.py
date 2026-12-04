@@ -754,9 +754,10 @@ async def delete(body: DeleteBody, request: Request) -> dict:
     if shared_with:
         blockers.append({"code": "shared_checkpoint", "shared_with": shared_with,
                          "message": (
-            f"The weights file {checkpoint} is also used by: {', '.join(shared_with)}. "
-            f"Deleting would remove files those models need, so HELM refuses. Remove those "
-            f"registrations first if you truly want the file gone.")})
+            f"The weights file {checkpoint} is also used by: {', '.join(shared_with)}. Deleting "
+            f"would remove files those models need, so HELM refuses — and Lemonade has no "
+            f"delete-registration-only option. Note this registration frees NO disk if deleted "
+            f"(the file is shared), so to declutter the list, archive it instead of deleting.")})
     if is_loaded:
         blockers.append({"code": "loaded", "message":
             f"{body.model_name} is currently LOADED. Unload it before deleting its weights."})
@@ -806,5 +807,29 @@ async def delete(body: DeleteBody, request: Request) -> dict:
         raise HTTPException(status_code=502, detail={"kind": e.kind, "detail": str(e)})
 
     _cache(request).invalidate()
+
+    # Read-back: trust nothing (house rule). Lemonade can return success and
+    # still leave the model registered — its delete removes files from its OWN
+    # managed storage, so a model whose weights live elsewhere (a localai path
+    # like /mnt/nvme-apps/.../localai/models/...) is accepted but not removed.
+    # Reporting a false "deleted" is the exact confident-wrong this avoids.
+    try:
+        after = await client.request(
+            "GET", "/api/v1/models", params={"show_all": "true"}, timeout=FAST)
+        a_entries = after.get("data", after) if isinstance(after, dict) else after
+        still_registered = any(
+            isinstance(m, dict) and m.get("id") == body.model_name for m in (a_entries or []))
+    except UpstreamError:
+        still_registered = False  # can't verify; don't manufacture a failure either
+
+    if still_registered:
+        return {"deleted": False, "model_name": body.model_name,
+                "note": (
+                    f"Lemonade accepted the delete but {body.model_name} is STILL registered. Its "
+                    f"weights are outside Lemonade's managed storage (checkpoint: {checkpoint}), so "
+                    f"Lemonade's delete can't remove them — it only deletes files it owns. Remove it "
+                    f"at the source (e.g. the localai models directory), or leave it: an external "
+                    f"registration costs no Lemonade disk."),
+                "result": result}
     return {"deleted": True, "removed": {"checkpoint": checkpoint, "size_gb": size_gb},
             "result": result}
