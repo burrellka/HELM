@@ -316,6 +316,12 @@ class PullBody(BaseModel):
     #: For a split GGUF: every shard's `org/repo:file.gguf` checkpoint, so HELM
     #: downloads them ALL (not just `checkpoint`). Empty/one = ordinary pull.
     shards: list[str] = Field(default_factory=list)
+    #: The download's total size in GB, from the quant picker's own fit math.
+    #: Drives the pre-download size + disk-space guards. None = unknown (a
+    #: built-in pulled by name, where Lemonade resolves the size itself).
+    estimated_gb: float | None = None
+    #: The explicit second confirm required above the large-download threshold.
+    confirm_large: bool = False
 
 
 HF_MODELS_API = "https://huggingface.co/api/models"
@@ -513,6 +519,50 @@ async def hf_detail(repo: str, request: Request) -> HFDetailOut:
                        files=files, pool_gb=pool_gb, used_gb=used_gb)
 
 
+# A pull this big is almost never a single quant — show it and make the operator
+# say yes a second time. The 433GB whole-repo incident is the reason.
+_LARGE_DOWNLOAD_GB = 50.0
+# Refuse a pull that would leave the model-cache disk under this fraction free.
+_MIN_FREE_FRACTION = 0.20
+
+
+async def _guard_download_size(client: LemonadeClient, body: "PullBody") -> None:
+    """Refuse/confirm a download by its size and the disk it lands on. Raises a
+    409 the UI turns into a second confirm (large) or a clear stop (disk)."""
+    gb = body.estimated_gb
+    if gb is None or gb <= 0:
+        return  # unknown size (built-in by name) — Lemonade resolves it; nothing to guard on
+
+    if gb >= _LARGE_DOWNLOAD_GB and not body.confirm_large:
+        raise HTTPException(status_code=409, detail={
+            "code": "large_download", "estimated_gb": round(gb, 1),
+            "message": (
+                f"This download is ~{gb:.1f} GB — that is large, and a whole-repo pull is how 433GB "
+                f"once landed on the box. Confirm you want exactly this ({body.model_name}); send "
+                f"confirm_large=true to proceed.")})
+
+    # Disk: read the model-cache storage live; refuse if the pull would drop it
+    # below the free floor. A read failure does not block (we don't invent a
+    # refusal), but it is noted.
+    try:
+        info = await client.request("GET", "/api/v1/system-info", timeout=FAST)
+        store = info.get("model_storage") if isinstance(info, dict) else None
+        free = (store or {}).get("free_bytes")
+        total = (store or {}).get("total_bytes")
+    except UpstreamError:
+        return
+    if not (isinstance(free, (int, float)) and isinstance(total, (int, float)) and total > 0):
+        return
+    need = gb * 1e9
+    free_after = free - need
+    if free_after < _MIN_FREE_FRACTION * total:
+        raise HTTPException(status_code=409, detail={
+            "code": "insufficient_disk",
+            "message": (
+                f"Refusing: ~{gb:.1f} GB would leave the model disk under {int(_MIN_FREE_FRACTION*100)}% "
+                f"free ({free_after/1e9:.0f} GB of {total/1e9:.0f} GB after the pull). Free space first.")})
+
+
 @router.post("/pull")
 async def pull(body: PullBody, request: Request) -> dict:
     """Start a download. Server-owned, so it survives a browser refresh.
@@ -527,6 +577,12 @@ async def pull(body: PullBody, request: Request) -> dict:
     """
     client = _require_admin(request)
     warnings: list[str] = []
+
+    # --- download guards (HALO, after the 433GB incident) -----------------
+    # Size + space, BEFORE the pull starts. HELM only pulls specific checkpoints
+    # into Lemonade's managed cache (never a whole repo, never root's cache), but
+    # these stop a big pull from filling the disk or going through unannounced.
+    await _guard_download_size(client, body)
 
     # Lemonade's rule (verified against the box): `checkpoint`/`recipe` are ONLY
     # accepted when the model name is `user.`-prefixed — a pull that sends them
@@ -804,6 +860,16 @@ async def delete(body: DeleteBody, request: Request) -> dict:
             json_body={"model_name": body.model_name}, timeout=CONTROL,
         )
     except UpstreamError as e:
+        # Extra-models-dir models are user-managed; Lemonade refuses them by
+        # design ("Cannot delete extra models via API"). That is not a HELM
+        # failure — surface the reason + the path, not a raw 502.
+        msg = str(e).lower()
+        if "extra models" in msg or "user-managed" in msg or "extra-models" in msg:
+            return {"deleted": False, "model_name": body.model_name, "extra_models_dir": True,
+                    "note": (
+                        f"{body.model_name} lives in Lemonade's extra-models-dir (user-managed: "
+                        f"{checkpoint}). Lemonade won't delete it via its API — remove the file on "
+                        f"the box, in the extra models directory.")}
         raise HTTPException(status_code=502, detail={"kind": e.kind, "detail": str(e)})
 
     _cache(request).invalidate()

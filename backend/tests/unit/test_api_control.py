@@ -139,6 +139,37 @@ def test_reads_still_work_without_an_admin_key(readonly_client):
     assert readonly_client.get("/api/v1/dashboard").status_code == 200
 
 
+# -- download guards (HALO, after the 433GB incident) ----------------------
+
+def _pull(c, **kw):
+    return c.post("/api/v1/library/pull", json={"model_name": "user.X", "checkpoint": "org/r:Q4", **kw})
+
+
+def test_large_download_needs_a_second_confirm(app_client):
+    r = _pull(app_client, estimated_gb=60)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "large_download"
+
+
+def test_large_download_proceeds_with_explicit_confirm(app_client):
+    # 60 GB clears the disk floor on the fixture (~1.57TB free), so confirm lets it through.
+    assert _pull(app_client, estimated_gb=60, confirm_large=True).status_code == 200
+
+
+def test_download_refused_when_it_would_fill_the_disk(app_client):
+    # 1200 GB would drop free below 20% of 2.01TB — refuse even with confirm.
+    r = _pull(app_client, estimated_gb=1200, confirm_large=True)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "insufficient_disk"
+
+
+def test_small_download_is_unguarded(app_client):
+    assert _pull(app_client, estimated_gb=10).status_code == 200
+
+
+def test_unknown_size_is_unguarded(app_client):
+    # A built-in pulled by name carries no estimate; Lemonade resolves the size.
+    assert app_client.post("/api/v1/library/pull", json={"model_name": "builtin-thing"}).status_code == 200
+
+
 def test_operator_metadata_works_without_an_admin_key(readonly_client):
     """It writes to HELM's own DB, not the fleet. Gating it on the Lemonade
     key would be gatekeeping for no reason."""

@@ -29,6 +29,8 @@ class StubClient:
         #: (models whose files live outside Lemonade's managed storage). The
         #: read-back must catch this and report deleted:false.
         self.delete_noops = False
+        #: When set, /delete raises Lemonade's extra-models refusal.
+        self.delete_extra_models_error = False
 
     @property
     def has_admin_key(self) -> bool:
@@ -42,6 +44,11 @@ class StubClient:
         if path.endswith("/api/v1/delete"):
             name = (json_body or {}).get("model_name")
             self.deleted.append(name)
+            if self.delete_extra_models_error:
+                from kblocallm.upstream.client import UpstreamError, UpstreamErrorKind
+                raise UpstreamError(kind=UpstreamErrorKind.REJECTED, status_code=502,
+                                    message="Cannot delete extra models via API. Models in "
+                                            "--extra-models-dir are user-managed.")
             if not self.delete_noops:
                 # A real delete removes the registration (so the read-back sees it gone).
                 self.catalog = [m for m in self.catalog if m.get("id") != name]
@@ -118,6 +125,17 @@ def test_standalone_dry_run_would_remove_weights(client):
     j = _delete(client, "Solo-7B-GGUF", dry_run=True).json()
     assert j["blocked"] is False
     assert j["plan"]["would_remove_weights"] is True and j["plan"]["size_gb"] == 4.2
+
+
+def test_extra_models_dir_refusal_is_a_clean_message_not_a_502(client):
+    """Lemonade refuses extra-models-dir deletes by design. HELM surfaces the
+    reason + path, not a raw 502."""
+    client.stub.delete_extra_models_error = True
+    r = _delete(client, "Solo-7B-GGUF", confirm=True)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["deleted"] is False and body.get("extra_models_dir") is True
+    assert "extra-models" in body["note"].lower() or "extra models" in body["note"].lower()
 
 
 def test_a_noop_delete_is_reported_honestly_not_as_deleted(client):

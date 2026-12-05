@@ -776,9 +776,13 @@ export const api = {
 
   exportMetadata: () => request<unknown>('/library/export'),
 
-  pull: (model_name: string, checkpoint?: string, recipe?: string, shards?: string[]) =>
+  pull: (model_name: string, checkpoint?: string, recipe?: string, shards?: string[],
+         opts?: { estimated_gb?: number | null; confirm_large?: boolean }) =>
     request<{ started: boolean; warnings: string[] }>('/library/pull', {
-      method: 'POST', body: JSON.stringify({ model_name, checkpoint, recipe, shards: shards ?? [] }),
+      method: 'POST', body: JSON.stringify({
+        model_name, checkpoint, recipe, shards: shards ?? [],
+        estimated_gb: opts?.estimated_gb ?? null, confirm_large: opts?.confirm_large ?? false,
+      }),
     }),
 
   /** Server-owned download jobs — survives a browser refresh. `active` is the

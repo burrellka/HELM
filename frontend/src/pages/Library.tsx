@@ -399,15 +399,25 @@ function HFQuantRow({ f, managementEnabled, onDownloaded, fitColor, fitLabel }: 
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const splitCount = f.shards?.length ?? 0;
-  const download = async () => {
+  const download = async (confirmLarge = false) => {
     setBusy(true); setNote(null);
     try {
-      const r = await api.pull(f.pull_name, f.checkpoint, f.recipe, f.shards);
+      const r = await api.pull(f.pull_name, f.checkpoint, f.recipe, f.shards,
+        { estimated_gb: f.size_gb, confirm_large: confirmLarge });
       setNote(`Downloading as ${f.pull_name} — watch the header indicator.`
         + (r.warnings?.length ? ' ' + r.warnings.join(' ') : ''));
       onDownloaded();
     } catch (e) {
-      setNote(`Could not start: ${e instanceof Error ? e.message : String(e)}`);
+      const d = (e instanceof ApiError ? e.detail : null) as { code?: string; message?: string } | null;
+      // >50GB needs an explicit second confirm; disk-too-full is a hard stop.
+      if (d?.code === 'large_download') {
+        if (window.confirm(d.message ?? `This is a large download (~${f.size_gb ?? '?'} GB). Proceed?`)) {
+          setBusy(false); await download(true); return;
+        }
+        setNote('Download cancelled.');
+      } else {
+        setNote(d?.message ?? `Could not start: ${e instanceof Error ? e.message : String(e)}`);
+      }
     } finally { setBusy(false); }
   };
   return (
